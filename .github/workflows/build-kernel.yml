@@ -1,40 +1,55 @@
-name: Build Kernel Samsung A05M (6.6)
+name: Build Kernel Samsung A05M
 
 on:
   workflow_dispatch:
     inputs:
       ksu_version:
-        description: 'KernelSU Version (e.g., v0.9.5 or leave empty to skip)'
+        description: 'KernelSU version (e.g. v0.9.5, leave empty to skip)'
         required: false
         default: ''
-      suspend_drivers:
-        description: 'Suspend problematic drivers? (true/false)'
-        required: false
-        default: 'false'
 
 env:
-  KERNEL_NAME: android_kernel_samsung_a05m-6.6
-  DEVICE_CODENAME: a05m
-  DEFCONFIG: a05m_defconfig # GANTI DENGAN NAMA DEFCONFIG LU YANG ASLI!
   ARCH: arm64
-  CLANG_VERSION: r530567 # Clang versi terbaru yang stabil untuk kernel 6.6
   OUT_DIR: out
+  CLANG_VERSION: r530567
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
     steps:
-      - name: Checkout Source
+      - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Setup Environment & Toolchain
+      - name: Auto-Detect Defconfig & Cross-Compile Prefix
+        id: detect
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          # Auto-detect defconfig untuk a05m
+          DEFCONFIG=$(find arch/arm64/configs/ -iname "*a05m*defconfig" -printf "%f\n" | head -1)
+          if [ -z "$DEFCONFIG" ]; then
+            echo "::error::No a05m defconfig found! Available configs:"
+            ls arch/arm64/configs/
+            exit 1
+          fi
+          echo "defconfig=$DEFCONFIG" >> $GITHUB_OUTPUT
+          echo "Detected defconfig: $DEFCONFIG"
+
+          # Auto-detect CROSS_COMPILE prefix dari Makefile
+          PREFIX=$(grep -oP 'CROSS_COMPILE\s*[:?]?=\s*\K[a-zA-Z0-9_-]+-' arch/arm64/Makefile 2>/dev/null | head -1)
+          if [ -z "$PREFIX" ]; then
+            PREFIX="aarch64-linux-gnu-"
+            echo "No CROSS_COMPILE in Makefile, fallback to: $PREFIX"
+          fi
+          echo "cross_compile=$PREFIX" >> $GITHUB_OUTPUT
+          echo "Detected CROSS_COMPILE: $PREFIX"
+
+      - name: Setup Build Environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
             python3 python3-pip python3-dev \
             git ccache automake flex lzop bison gperf \
             build-essential zip curl zlib1g-dev \
@@ -42,86 +57,90 @@ jobs:
             pngcrush schedtool dpkg-dev make optipng \
             libssl-dev xsltproc unzip device-tree-compiler \
             libncurses-dev libelf-dev libdw-dev \
-            bc kmod rsync wget
-            
-          sudo apt-get install -y gcc-aarch64-linux-gnu --no-install-recommends
-          
-          # Build lz4
-          git clone --depth=1 https://github.com/lz4/lz4.git /tmp/lz4
-          cd /tmp/lz4 && make -j$(nproc) && sudo make install
-          cd $GITHUB_WORKSPACE
-          
-          # Download Clang
+            bc kmod rsync wget lz4 \
+            gcc-aarch64-linux-gnu
+
+          # Verifikasi toolchain kritis
+          echo "=== Toolchain Verification ==="
+          which lz4 && lz4 --version || { echo "::error::lz4 missing"; exit 1; }
+          which aarch64-linux-gnu-gcc && aarch64-linux-gnu-gcc --version | head -1 || { echo "::error::cross-compiler missing"; exit 1; }
+          python3 --version
+
+      - name: Download Clang Toolchain
+        run: |
           mkdir -p clang
-          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz -O clang.tar.gz
+          wget -q --retry-connrefused --tries=3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${{ env.CLANG_VERSION }}.tar.gz" \
+            -O clang.tar.gz
           tar -xf clang.tar.gz -C clang
           rm clang.tar.gz
-          
           echo "$(pwd)/clang/bin" >> $GITHUB_PATH
-          echo "CCACHE_DIR=$(pwd)/.ccache" >> $GITHUB_ENV
+          clang --version | head -1
 
       - name: Integrate KernelSU (Optional)
         if: ${{ github.event.inputs.ksu_version != '' }}
         run: |
           curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s ${{ github.event.inputs.ksu_version }}
-          echo "CONFIG_KPROBES=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
-          echo "CONFIG_HAVE_KPROBES=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
-          echo "CONFIG_KPROBE_EVENTS=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+          DEFCONFIG="${{ steps.detect.outputs.defconfig }}"
+          for cfg in CONFIG_KPROBES CONFIG_HAVE_KPROBES CONFIG_KPROBE_EVENTS; do
+            sed -i "/$cfg/d" "arch/$ARCH/configs/$DEFCONFIG"
+            echo "${cfg}=y" >> "arch/$ARCH/configs/$DEFCONFIG"
+          done
+          echo "KernelSU ${{ github.event.inputs.ksu_version }} integrated"
 
       - name: Configure Kernel
         run: |
           export KBUILD_BUILD_HOST="GitHub-Actions"
           export KBUILD_BUILD_USER="n666ir"
-          make -j$(nproc --all) O=${{ env.OUT_DIR }} ARCH=${{ env.ARCH }} CC=clang ${{ env.DEFCONFIG }}
+          make -j$(nproc) O=${{ env.OUT_DIR }} ARCH=${{ env.ARCH }} CC=clang \
+            ${{ steps.detect.outputs.defconfig }}
 
-      - name: Build Kernel Image
+      - name: Build Kernel
         id: build
         run: |
           export KBUILD_BUILD_HOST="GitHub-Actions"
           export KBUILD_BUILD_USER="n666ir"
           
-          MAKE_ARGS="-j$(nproc --all) O=${{ env.OUT_DIR }} ARCH=${{ env.ARCH }} CC=clang \
+          make -j$(nproc) O=${{ env.OUT_DIR }} ARCH=${{ env.ARCH }} CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- \
-            CROSS_COMPILE_ARM32=arm-linux-androideabi-"
-            
-          make $MAKE_ARGS Image.gz dtbs 2>&1 | tee build.log
+            CROSS_COMPILE=${{ steps.detect.outputs.cross_compile }} \
+            Image.gz dtbs 2>&1 | tee ${{ env.OUT_DIR }}/build.log
           
-          # Cek apakah build sukses
           if [ -f "${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz" ]; then
             echo "status=success" >> $GITHUB_OUTPUT
             echo "date=$(date +%Y%m%d-%H%M)" >> $GITHUB_OUTPUT
           else
-            echo "::error::Build failed! Check build.log"
+            echo "::error::Build failed! Last 50 lines of build.log:"
+            tail -50 ${{ env.OUT_DIR }}/build.log
             exit 1
           fi
 
       - name: Upload Artifacts
-        if: steps.build.outputs.status == 'success'
+        if: always() && steps.build.outputs.status == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: Image-${{ env.DEVICE_CODENAME }}-${{ steps.build.outputs.date }}
+          name: kernel-a05m-${{ steps.build.outputs.date }}
           path: |
             ${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz
             ${{ env.OUT_DIR }}/arch/arm64/boot/dts/**/*.dtb
-            build.log
+            ${{ env.OUT_DIR }}/build.log
+          retention-days: 7
 
-      - name: Create Release
-        if: steps.build.outputs.status == 'success' && github.ref == 'refs/heads/main'
+      - name: Create GitHub Release
+        if: steps.build.outputs.status == 'success' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ steps.build.outputs.date }}
-          name: Kernel Build ${{ steps.build.outputs.date }}
-          files: |
-            ${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz
+          name: "A05M Kernel ${{ steps.build.outputs.date }}"
+          files: ${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz
           body: |
             ## Samsung Galaxy A05M Kernel Build
-            - **Base:** Linux 6.6
-            - **Defconfig:** `${{ env.DEFCONFIG }}`
-            - **Toolchain:** Clang ${{ env.CLANG_VERSION }}
-            - **KernelSU:** ${{ github.event.inputs.ksu_version || 'Not Included' }}
-            - **Built by:** GitHub Actions CI
-            
-            > Flash at your own risk!
+            | Item | Value |
+            |------|-------|
+            | Defconfig | `${{ steps.detect.outputs.defconfig }}` |
+            | CROSS_COMPILE | `${{ steps.detect.outputs.cross_compile }}` |
+            | Clang | ${{ env.CLANG_VERSION }} |
+            | KernelSU | ${{ github.event.inputs.ksu_version || 'None' }} |
+            | Runner | ubuntu-24.04 |
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

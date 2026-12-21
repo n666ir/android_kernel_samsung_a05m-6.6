@@ -27,25 +27,32 @@ jobs:
       - name: Auto-Detect Defconfig & Cross-Compile Prefix
         id: detect
         run: |
-          # Auto-detect defconfig untuk a05m
-          DEFCONFIG=$(find arch/arm64/configs/ -iname "*a05m*defconfig" -printf "%f\n" | head -1)
-          if [ -z "$DEFCONFIG" ]; then
-            echo "::error::No a05m defconfig found! Available configs:"
-            ls arch/arm64/configs/
-            exit 1
+          # Untuk ACK/GKI kernel, gunakan gki_defconfig sebagai base
+          # Config device-specific (a05m) biasanya di repo device atau fragment terpisah
+          if [ -f "arch/arm64/configs/gki_defconfig" ]; then
+            DEFCONFIG="gki_defconfig"
+            echo "This is an ACK/GKI tree. Using gki_defconfig as base."
+            echo "   Device-specific config should be merged via fragment or vendor repo."
+          else
+            # Fallback: cari defconfig apapun yang tersedia
+            DEFCONFIG=$(ls arch/arm64/configs/*defconfig 2>/dev/null | head -1 | xargs basename)
+            if [ -z "$DEFCONFIG" ]; then
+              echo "::error::No defconfig found at all!"
+              ls arch/arm64/configs/
+              exit 1
+            fi
           fi
           echo "defconfig=$DEFCONFIG" >> $GITHUB_OUTPUT
-          echo "Detected defconfig: $DEFCONFIG"
+          echo "Selected defconfig: $DEFCONFIG"
 
           # Auto-detect CROSS_COMPILE prefix dari Makefile
           PREFIX=$(grep -oP 'CROSS_COMPILE\s*[:?]?=\s*\K[a-zA-Z0-9_-]+-' arch/arm64/Makefile 2>/dev/null | head -1)
           if [ -z "$PREFIX" ]; then
             PREFIX="aarch64-linux-gnu-"
-            echo "No CROSS_COMPILE in Makefile, fallback to: $PREFIX"
           fi
           echo "cross_compile=$PREFIX" >> $GITHUB_OUTPUT
-          echo "Detected CROSS_COMPILE: $PREFIX"
-
+          echo "CROSS_COMPILE: $PREFIX"
+          
       - name: Setup Build Environment
         run: |
           sudo apt-get update -qq

@@ -37,23 +37,28 @@ jobs:
           sudo apt-get install -y \
             python3 python3-pip python3-dev \
             git ccache automake flex lzop bison gperf \
-            build-essential zip curl zlib1g-dev g++-multilib \
+            build-essential zip curl zlib1g-dev \
             libxml2-utils bzip2 libbz2-dev squashfs-tools \
             pngcrush schedtool dpkg-dev make optipng \
             libssl-dev xsltproc unzip device-tree-compiler \
             libncurses-dev libelf-dev libdw-dev \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf \
-            bc kmod rsync
+            bc kmod rsync wget
             
-          # Install lz4
+          sudo apt-get install -y gcc-aarch64-linux-gnu --no-install-recommends
+          
+          # Build lz4
           git clone --depth=1 https://github.com/lz4/lz4.git /tmp/lz4
           cd /tmp/lz4 && make -j$(nproc) && sudo make install
           cd $GITHUB_WORKSPACE
           
-          # Set PATH & Ccache
+          # Download Clang
+          mkdir -p clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz -O clang.tar.gz
+          tar -xf clang.tar.gz -C clang
+          rm clang.tar.gz
+          
           echo "$(pwd)/clang/bin" >> $GITHUB_PATH
           echo "CCACHE_DIR=$(pwd)/.ccache" >> $GITHUB_ENV
-          ccache -M 10G
 
       - name: Integrate KernelSU (Optional)
         if: ${{ github.event.inputs.ksu_version != '' }}

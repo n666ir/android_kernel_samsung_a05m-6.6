@@ -1,0 +1,119 @@
+name: Build Kernel Samsung A05M (6.6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_version:
+        description: 'KernelSU Version (e.g., v0.9.5 or leave empty to skip)'
+        required: false
+        default: ''
+      suspend_drivers:
+        description: 'Suspend problematic drivers? (true/false)'
+        required: false
+        default: 'false'
+
+env:
+  KERNEL_NAME: android_kernel_samsung_a05m-6.6
+  DEVICE_CODENAME: a05m
+  DEFCONFIG: a05m_defconfig # GANTI DENGAN NAMA DEFCONFIG LU YANG ASLI!
+  ARCH: arm64
+  CLANG_VERSION: r530567 # Clang versi terbaru yang stabil untuk kernel 6.6
+  OUT_DIR: out
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Environment & Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 git ccache automake flex lzop bison \
+            gperf build-essential zip curl zlib1g-dev g++-multilib libxml2-utils \
+            bzip2 libbz2-dev libbz2-1.0 libghc-bzlib-dev squashfs-tools pngcrush \
+            schedtool dpkg-dev liblz4-tool make optipng maven libssl-dev pwgen \
+            libswitch-perl policycoreutils xsltproc libxml-parser-perl mercurial \
+            libc6-dev-i386 lib32ncurses5-dev libx11-dev lib32z-dev libgl1-mesa-dev \
+            xsltproc unzip device-tree-compiler python2 python3-pip
+          
+          # Download Clang Toolchain
+          mkdir -p clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${{ env.CLANG_VERSION }}.tar.gz -O clang.tar.gz
+          tar -xf clang.tar.gz -C clang
+          rm clang.tar.gz
+          
+          # Set PATH
+          echo "$(pwd)/clang/bin" >> $GITHUB_PATH
+          echo "CCACHE_DIR=$(pwd)/.ccache" >> $GITHUB_ENV
+
+      - name: Integrate KernelSU (Optional)
+        if: ${{ github.event.inputs.ksu_version != '' }}
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s ${{ github.event.inputs.ksu_version }}
+          echo "CONFIG_KPROBES=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+          echo "CONFIG_HAVE_KPROBES=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+          echo "CONFIG_KPROBE_EVENTS=y" >> arch/arm64/configs/${{ env.DEFCONFIG }}
+
+      - name: Configure Kernel
+        run: |
+          export KBUILD_BUILD_HOST="GitHub-Actions"
+          export KBUILD_BUILD_USER="n666ir"
+          make -j$(nproc --all) O=${{ env.OUT_DIR }} ARCH=${{ env.ARCH }} CC=clang ${{ env.DEFCONFIG }}
+
+      - name: Build Kernel Image
+        id: build
+        run: |
+          export KBUILD_BUILD_HOST="GitHub-Actions"
+          export KBUILD_BUILD_USER="n666ir"
+          
+          MAKE_ARGS="-j$(nproc --all) O=${{ env.OUT_DIR }} ARCH=${{ env.ARCH }} CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=arm-linux-androideabi-"
+            
+          make $MAKE_ARGS Image.gz dtbs 2>&1 | tee build.log
+          
+          # Cek apakah build sukses
+          if [ -f "${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz" ]; then
+            echo "status=success" >> $GITHUB_OUTPUT
+            echo "date=$(date +%Y%m%d-%H%M)" >> $GITHUB_OUTPUT
+          else
+            echo "::error::Build failed! Check build.log"
+            exit 1
+          fi
+
+      - name: Upload Artifacts
+        if: steps.build.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-${{ env.DEVICE_CODENAME }}-${{ steps.build.outputs.date }}
+          path: |
+            ${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz
+            ${{ env.OUT_DIR }}/arch/arm64/boot/dts/**/*.dtb
+            build.log
+
+      - name: Create Release
+        if: steps.build.outputs.status == 'success' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ steps.build.outputs.date }}
+          name: Kernel Build ${{ steps.build.outputs.date }}
+          files: |
+            ${{ env.OUT_DIR }}/arch/arm64/boot/Image.gz
+          body: |
+            ## Samsung Galaxy A05M Kernel Build
+            - **Base:** Linux 6.6
+            - **Defconfig:** `${{ env.DEFCONFIG }}`
+            - **Toolchain:** Clang ${{ env.CLANG_VERSION }}
+            - **KernelSU:** ${{ github.event.inputs.ksu_version || 'Not Included' }}
+            - **Built by:** GitHub Actions CI
+            
+            > Flash at your own risk!
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
